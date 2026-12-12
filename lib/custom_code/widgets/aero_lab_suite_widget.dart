@@ -8,9 +8,12 @@ import 'package:flutter/material.dart' hide RepeatMode;
 
 import 'package:flutter/material.dart';
 
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/services.dart';
+import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
@@ -59,6 +62,7 @@ enum _AeroPage {
   isaLab,
   turnLab,
   licenses,
+  paywall,
 }
 
 // =============================================================================
@@ -253,6 +257,7 @@ class AeroLabSuiteWidget extends StatefulWidget {
     this.webViewUrl,
     this.onPrivacyPolicyTap,
     this.onTermsOfUseTap,
+    this.onContactUsTap,
   });
 
   final double? width;
@@ -260,19 +265,508 @@ class AeroLabSuiteWidget extends StatefulWidget {
   final String? webViewUrl;
   final Future Function()? onPrivacyPolicyTap;
   final Future Function()? onTermsOfUseTap;
+  final Future Function()? onContactUsTap;
 
   @override
   State<AeroLabSuiteWidget> createState() => _AeroLabSuiteWidgetState();
 }
 
 class _AeroLabSuiteWidgetState extends State<AeroLabSuiteWidget> {
-  _AeroPage _currentPage = _AeroPage.home;
+  // RevenueCat Config (Airfoil Lab 3D)
+  static const String _kAppleApiKey = 'appl_nnQxCiKezOEwFTyRgxRdoBWrxpD';
+  static const String _kProEntitlementId = 'airfoil_lab_pro';
+  static const String _kDefaultLifetimePackageId = r'$rc_lifetime';
+  static const String _kDirectProductId = 'com.airfoillab3d.pro.lifetime';
 
+  _AeroPage _currentPage = _AeroPage.home;
+  _AeroPage? _pendingTargetPage;
+
+  // RevenueCat State
+  bool _isPro = false;
+  bool _isLoadingOfferings = false;
+  bool _isPurchasing = false;
+  bool _isRestoring = false;
+  Package? _lifetimePackage;
+  StoreProduct? _directProduct;
+  String? _livePriceString;
+  String? _lastLoadError;
+
+  // Subtle Status Banner State
+  String? _toastMessage;
+  Color _toastAccent = const Color(0xFFFFFFFF);
+  IconData _toastIcon = Icons.info_outline_rounded;
+  Timer? _toastTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _initRevenueCatCheck();
+  }
+
+  @override
+  void dispose() {
+    _toastTimer?.cancel();
+    super.dispose();
+  }
+
+  // ===========================================================================
+  // REVENUECAT BACKGROUND SYNC & ACTIONS
+  // ===========================================================================
+  Future<bool> _ensureConfigured() async {
+    if (kIsWeb) return false;
+    try {
+      final bool configured = await Purchases.isConfigured;
+      if (!configured) {
+        await Purchases.configure(
+          PurchasesConfiguration(_kAppleApiKey),
+        );
+      }
+      return true;
+    } catch (e) {
+      _lastLoadError = 'Config error: $e';
+      return false;
+    }
+  }
+
+  Future<void> _initRevenueCatCheck() async {
+    if (kIsWeb) return;
+    if (!await _ensureConfigured()) return;
+    await Future.wait([
+      _refreshEntitlementStatus(),
+      _loadLifetimeOffering(),
+    ]);
+  }
+
+  Future<bool> _refreshEntitlementStatus() async {
+    if (!await _ensureConfigured()) return _isPro;
+    try {
+      final CustomerInfo info = await Purchases.getCustomerInfo();
+      final bool hasPro =
+          info.entitlements.active.containsKey(_kProEntitlementId);
+      if (mounted) {
+        setState(() => _isPro = hasPro);
+      }
+      return hasPro;
+    } catch (_) {
+      return _isPro;
+    }
+  }
+
+  Future<void> _loadLifetimeOffering() async {
+    if (!await _ensureConfigured()) return;
+    if (mounted) {
+      setState(() {
+        _isLoadingOfferings = true;
+        _lastLoadError = null;
+      });
+    }
+    try {
+      // 1) Try RevenueCat Offerings (current -> default -> any)
+      final Offerings offerings = await Purchases.getOfferings();
+      final Offering? targetOffering = offerings.current ??
+          offerings.getOffering('default') ??
+          (offerings.all.values.isNotEmpty ? offerings.all.values.first : null);
+
+      if (targetOffering != null) {
+        final Package? pkg = targetOffering.lifetime ??
+            targetOffering.getPackage(_kDefaultLifetimePackageId) ??
+            (targetOffering.availablePackages.isNotEmpty
+                ? targetOffering.availablePackages.first
+                : null);
+
+        if (pkg != null && mounted) {
+          setState(() {
+            _lifetimePackage = pkg;
+            _livePriceString = pkg.storeProduct.priceString;
+            _lastLoadError = null;
+          });
+          return;
+        }
+      }
+
+      // 2) Direct Apple StoreKit Fallback (bypasses Offering config delays)
+      final List<StoreProduct> directProducts = await Purchases.getProducts(
+        [_kDirectProductId],
+        productCategory: ProductCategory.nonSubscription,
+      );
+
+      if (directProducts.isNotEmpty && mounted) {
+        setState(() {
+          _directProduct = directProducts.first;
+          _livePriceString = directProducts.first.priceString;
+          _lastLoadError = null;
+        });
+        return;
+      }
+
+      _lastLoadError = 'Apple returned 0 products for $_kDirectProductId';
+    } on PlatformException catch (e) {
+      _lastLoadError = 'RC [${e.code}]: ${e.message ?? e.details}';
+    } catch (e) {
+      _lastLoadError = 'Load error: $e';
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingOfferings = false);
+      }
+    }
+  }
+
+  Future<void> _handlePurchaseLifetime() async {
+    if (_isPurchasing || _isRestoring) return;
+
+    if (kIsWeb) {
+      _showToast('Purchases are available on iOS devices.');
+      return;
+    }
+
+    HapticFeedback.mediumImpact();
+    setState(() => _isPurchasing = true);
+
+    try {
+      if (_lifetimePackage == null && _directProduct == null) {
+        await _loadLifetimeOffering();
+      }
+
+      final Package? pkg = _lifetimePackage;
+      final StoreProduct? direct = _directProduct;
+
+      if (pkg == null && direct == null) {
+        if (mounted) {
+          _showToast(
+            _lastLoadError ??
+                'Unable to load product right now. Please try again.',
+            isError: true,
+          );
+        }
+        return;
+      }
+
+      if (pkg != null) {
+        await Purchases.purchasePackage(pkg);
+      } else {
+        await Purchases.purchaseStoreProduct(direct!);
+      }
+
+      final bool hasPro = await _refreshEntitlementStatus();
+
+      if (!mounted) return;
+
+      if (hasPro) {
+        HapticFeedback.heavyImpact();
+        final _AeroPage destination = _pendingTargetPage ?? _AeroPage.home;
+        setState(() {
+          _isPro = true;
+          _pendingTargetPage = null;
+          _currentPage = destination;
+        });
+        _showToast(
+          'Lifetime Pro unlocked. Welcome aboard.',
+          isSuccess: true,
+        );
+      }
+    } on PlatformException catch (e) {
+      final PurchasesErrorCode code = PurchasesErrorHelper.getErrorCode(e);
+      if (code != PurchasesErrorCode.purchaseCancelledError && mounted) {
+        _showToast(
+          'Purchase error [${e.code}]: ${e.message ?? 'Please try again.'}',
+          isError: true,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        _showToast(
+          'Error: $e',
+          isError: true,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isPurchasing = false);
+      }
+    }
+  }
+
+  Future<void> _handleRestorePurchases() async {
+    if (_isRestoring || _isPurchasing) return;
+
+    if (kIsWeb) {
+      _showToast('Restore is available on iOS devices.');
+      return;
+    }
+
+    HapticFeedback.lightImpact();
+    setState(() => _isRestoring = true);
+
+    try {
+      if (!await _ensureConfigured()) return;
+      final CustomerInfo info = await Purchases.restorePurchases();
+      final bool hasPro =
+          info.entitlements.active.containsKey(_kProEntitlementId);
+
+      if (!mounted) return;
+
+      if (hasPro) {
+        HapticFeedback.heavyImpact();
+        final _AeroPage destination = _currentPage == _AeroPage.paywall
+            ? (_pendingTargetPage ?? _AeroPage.home)
+            : _currentPage;
+        setState(() {
+          _isPro = true;
+          _pendingTargetPage = null;
+          _currentPage = destination;
+        });
+        _showToast(
+          'Purchase restored. Full access unlocked.',
+          isSuccess: true,
+        );
+      } else {
+        _showToast('No previous purchase found for this account.');
+      }
+    } catch (_) {
+      if (mounted) {
+        _showToast(
+          'Restore failed. Check your connection and try again.',
+          isError: true,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isRestoring = false);
+      }
+    }
+  }
+
+  void _showToast(
+    String message, {
+    bool isSuccess = false,
+    bool isError = false,
+  }) {
+    _toastTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _toastMessage = message;
+      _toastAccent = isSuccess
+          ? _AeroPalette.emerald
+          : isError
+              ? _AeroPalette.coral
+              : _AeroPalette.textPrimary;
+      _toastIcon = isSuccess
+          ? Icons.check_circle_outline_rounded
+          : isError
+              ? Icons.error_outline_rounded
+              : Icons.info_outline_rounded;
+    });
+    _toastTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) {
+        setState(() => _toastMessage = null);
+      }
+    });
+  }
+
+  // ===========================================================================
+  // NAVIGATION & FEATURE GATING
+  // ===========================================================================
   void _navigateTo(_AeroPage page) {
     if (_currentPage == page) return;
     setState(() {
       _currentPage = page;
     });
+  }
+
+  void _openPaywall({_AeroPage? targetPage}) {
+    if (targetPage != null) {
+      _pendingTargetPage = targetPage;
+    }
+    if (_livePriceString == null && !_isLoadingOfferings && !kIsWeb) {
+      _loadLifetimeOffering();
+    }
+    setState(() {
+      _currentPage = _AeroPage.paywall;
+    });
+  }
+
+  Future<void> _handleProtectedFeatureTap(_AeroPage targetPage) async {
+    if (_isPro) {
+      _navigateTo(targetPage);
+      return;
+    }
+
+    if (_livePriceString == null && !_isLoadingOfferings && !kIsWeb) {
+      _loadLifetimeOffering();
+    }
+
+    HapticFeedback.lightImpact();
+    _pendingTargetPage = targetPage;
+    await _showUnlockPromptDialog(targetPage);
+  }
+
+  Future<void> _showUnlockPromptDialog(_AeroPage targetPage) async {
+    late final String title;
+    late final String description;
+
+    switch (targetPage) {
+      case _AeroPage.webView:
+        title = 'C172S 3D Aerodynamics Lab';
+        description =
+            'Unlock the real-time 3D wind tunnel to adjust wing geometry, angle of attack, aspect ratio, lift, drag, and stall margin.';
+        break;
+      case _AeroPage.isaLab:
+        title = 'ISA & True Airspeed Lab';
+        description =
+            'Unlock the ICAO Doc 7488 atmospheric engine with density altitude, compressible EAS/TAS/Mach conversion, and TAT ram rise.';
+        break;
+      case _AeroPage.turnLab:
+        title = 'Turn Radius & Rate Visualizer';
+        description =
+            'Unlock the live animated turn trajectory radar with wind drift trochoids, load factor G-limits, and accelerated stall speeds.';
+        break;
+      default:
+        title = 'Airfoil Lab 3D Pro';
+        description =
+            'Unlock the full 3D wind tunnel and all offline flight physics laboratories with a single lifetime purchase.';
+    }
+
+    await showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Unlock Pro',
+      barrierColor: const Color(0xB803060B),
+      transitionDuration: const Duration(milliseconds: 210),
+      pageBuilder: (dialogContext, anim1, anim2) {
+        return BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 360),
+                child: Material(
+                  color: Colors.transparent,
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(24, 26, 24, 18),
+                    decoration: BoxDecoration(
+                      color: _AeroPalette.surface,
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(
+                        color: _AeroPalette.borderBright,
+                        width: 1,
+                      ),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x99000000),
+                          blurRadius: 32,
+                          offset: Offset(0, 14),
+                        ),
+                      ],
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 48,
+                            height: 48,
+                            decoration: BoxDecoration(
+                              color: _AeroPalette.surfaceElevated,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: _AeroPalette.borderBright,
+                              ),
+                            ),
+                            child: const Icon(
+                              Icons.lock_outline_rounded,
+                              color: _AeroPalette.textPrimary,
+                              size: 22,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+                        Text(
+                          title,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: _AeroPalette.textPrimary,
+                            fontSize: 19,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.3,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          description,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: _AeroPalette.textSecondary,
+                            fontSize: 13.5,
+                            height: 1.45,
+                          ),
+                        ),
+                        const SizedBox(height: 22),
+                        SizedBox(
+                          height: 48,
+                          child: ElevatedButton(
+                            onPressed: () {
+                              Navigator.of(dialogContext).pop();
+                              _openPaywall(targetPage: targetPage);
+                            },
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.white,
+                              foregroundColor: _AeroPalette.bgBottom,
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(13),
+                              ),
+                            ),
+                            child: const Text(
+                              'Unlock Now',
+                              style: TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: -0.1,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        TextButton(
+                          onPressed: () => Navigator.of(dialogContext).pop(),
+                          style: TextButton.styleFrom(
+                            foregroundColor: _AeroPalette.textSecondary,
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                          ),
+                          child: const Text(
+                            'Not Now',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+      transitionBuilder: (ctx, anim, secondaryAnim, child) {
+        final curved = CurvedAnimation(
+          parent: anim,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return FadeTransition(
+          opacity: curved,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.94, end: 1.0).animate(curved),
+            child: child,
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -318,6 +812,62 @@ class _AeroLabSuiteWidgetState extends State<AeroLabSuiteWidget> {
                   child: _buildCurrentPage(),
                 ),
               ),
+              if (_toastMessage != null)
+                Positioned(
+                  left: 20,
+                  right: 20,
+                  top: MediaQuery.of(context).padding.top + 12,
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 420),
+                      child: Material(
+                        color: Colors.transparent,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 11,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _AeroPalette.a(_AeroPalette.surface, 0.96),
+                            borderRadius: BorderRadius.circular(13),
+                            border: Border.all(
+                              color: _AeroPalette.a(_toastAccent, 0.40),
+                              width: 1,
+                            ),
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Color(0x66000000),
+                                blurRadius: 18,
+                                offset: Offset(0, 6),
+                              ),
+                            ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _toastIcon,
+                                color: _toastAccent,
+                                size: 18,
+                              ),
+                              const SizedBox(width: 10),
+                              Flexible(
+                                child: Text(
+                                  _toastMessage!,
+                                  style: const TextStyle(
+                                    color: _AeroPalette.textPrimary,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
             ],
           ),
         ),
@@ -330,11 +880,14 @@ class _AeroLabSuiteWidgetState extends State<AeroLabSuiteWidget> {
       case _AeroPage.home:
         return _HomeDashboardPage(
           key: const ValueKey('page_home'),
-          onOpenWebView: () => _navigateTo(_AeroPage.webView),
+          isPro: _isPro,
+          isRestoring: _isRestoring,
+          onOpenWebView: () => _handleProtectedFeatureTap(_AeroPage.webView),
           onOpenDragLab: () => _navigateTo(_AeroPage.dragLab),
-          onOpenIsaLab: () => _navigateTo(_AeroPage.isaLab),
-          onOpenTurnLab: () => _navigateTo(_AeroPage.turnLab),
+          onOpenIsaLab: () => _handleProtectedFeatureTap(_AeroPage.isaLab),
+          onOpenTurnLab: () => _handleProtectedFeatureTap(_AeroPage.turnLab),
           onOpenLicenses: () => _navigateTo(_AeroPage.licenses),
+          onRestorePurchasesTap: _handleRestorePurchases,
           onPrivacyPolicyTap: widget.onPrivacyPolicyTap,
           onTermsOfUseTap: widget.onTermsOfUseTap,
         );
@@ -364,7 +917,395 @@ class _AeroLabSuiteWidgetState extends State<AeroLabSuiteWidget> {
           key: const ValueKey('page_licenses'),
           onBack: () => _navigateTo(_AeroPage.home),
         );
+      case _AeroPage.paywall:
+        return _buildPaywallPage();
     }
+  }
+
+  // ===========================================================================
+  // CLEAN MINIMALIST PAYWALL SCREEN (MATCHING _AeroPalette)
+  // ===========================================================================
+  Widget _buildPaywallPage() {
+    return LayoutBuilder(
+      key: const ValueKey('page_paywall'),
+      builder: (context, constraints) {
+        final bool isTablet = constraints.maxWidth >= 650;
+
+        return CustomScrollView(
+          physics: const ClampingScrollPhysics(),
+          slivers: [
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  isTablet ? 36 : 24,
+                  12,
+                  isTablet ? 36 : 24,
+                  20,
+                ),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 440),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        // Minimal Close Button
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            Material(
+                              color: Colors.transparent,
+                              child: InkWell(
+                                onTap: () => _navigateTo(_AeroPage.home),
+                                borderRadius: BorderRadius.circular(20),
+                                child: Container(
+                                  width: 34,
+                                  height: 34,
+                                  decoration: BoxDecoration(
+                                    color: _AeroPalette.surfaceElevated,
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: _AeroPalette.border,
+                                    ),
+                                  ),
+                                  child: const Icon(
+                                    Icons.close_rounded,
+                                    color: _AeroPalette.textSecondary,
+                                    size: 18,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+
+                        const Spacer(flex: 2),
+
+                        // App Mark & Clean Headline
+                        Center(
+                          child: Container(
+                            width: 56,
+                            height: 56,
+                            decoration: BoxDecoration(
+                              color: _AeroPalette.surfaceElevated,
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(
+                                color: _AeroPalette.borderBright,
+                                width: 1,
+                              ),
+                            ),
+                            child: const Icon(
+                              Icons.flight_takeoff_rounded,
+                              color: _AeroPalette.textPrimary,
+                              size: 26,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 22),
+                        const Text(
+                          'Airfoil Lab 3D Pro',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: _AeroPalette.textPrimary,
+                            fontSize: 27,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: -0.6,
+                            height: 1.15,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        const Text(
+                          'Pay once. Own it forever.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: _AeroPalette.textSecondary,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+
+                        const SizedBox(height: 30),
+
+                        // 5 Concise Authentic Features
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          child: Column(
+                            children: [
+                              _buildPaywallFeatureLine(
+                                'Interactive C172S 3D Wind Tunnel & wing lab',
+                              ),
+                              const SizedBox(height: 14),
+                              _buildPaywallFeatureLine(
+                                'ICAO Doc 7488 ISA, density altitude & Mach lab',
+                              ),
+                              const SizedBox(height: 14),
+                              _buildPaywallFeatureLine(
+                                'Live Turn Radius, G-load & wind drift radar',
+                              ),
+                              const SizedBox(height: 14),
+                              _buildPaywallFeatureLine(
+                                'Real-time lift, drag, stall & static margin',
+                              ),
+                              const SizedBox(height: 14),
+                              _buildPaywallFeatureLine(
+                                'One-time purchase — all future updates free',
+                              ),
+                            ],
+                          ),
+                        ),
+
+                        const Spacer(flex: 3),
+                        const SizedBox(height: 26),
+
+                        // Single Clean Lifetime Summary Strip
+                        InkWell(
+                          onTap: (_livePriceString == null &&
+                                  !_isLoadingOfferings &&
+                                  !kIsWeb)
+                              ? _loadLifetimeOffering
+                              : null,
+                          borderRadius: BorderRadius.circular(16),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 18,
+                              vertical: 16,
+                            ),
+                            decoration: BoxDecoration(
+                              color: _AeroPalette.surface,
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(
+                                color: _AeroPalette.borderBright,
+                                width: 1,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                const Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'Lifetime Access',
+                                        style: TextStyle(
+                                          color: _AeroPalette.textPrimary,
+                                          fontSize: 15.5,
+                                          fontWeight: FontWeight.w700,
+                                          letterSpacing: -0.2,
+                                        ),
+                                      ),
+                                      SizedBox(height: 3),
+                                      Text(
+                                        'One-time payment • No subscription',
+                                        style: TextStyle(
+                                          color: _AeroPalette.textSecondary,
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                if (_isLoadingOfferings)
+                                  const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      valueColor: AlwaysStoppedAnimation<Color>(
+                                        _AeroPalette.textSecondary,
+                                      ),
+                                    ),
+                                  )
+                                else if (_livePriceString != null)
+                                  Text(
+                                    _livePriceString!,
+                                    style: const TextStyle(
+                                      color: _AeroPalette.textPrimary,
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: -0.3,
+                                    ),
+                                  )
+                                else
+                                  const Text(
+                                    'Once',
+                                    style: TextStyle(
+                                      color: _AeroPalette.textSecondary,
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+
+                        const SizedBox(height: 14),
+
+                        // Crisp Pure-White Primary CTA Button
+                        SizedBox(
+                          height: 54,
+                          child: ElevatedButton(
+                            onPressed:
+                                _isPurchasing ? null : _handlePurchaseLifetime,
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.white,
+                              disabledBackgroundColor: const Color(0xCCFFFFFF),
+                              foregroundColor: _AeroPalette.bgBottom,
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(15),
+                              ),
+                            ),
+                            child: _isPurchasing
+                                ? const SizedBox(
+                                    width: 20,
+                                    height: 20,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2.2,
+                                      valueColor: AlwaysStoppedAnimation<Color>(
+                                        _AeroPalette.bgBottom,
+                                      ),
+                                    ),
+                                  )
+                                : Text(
+                                    _livePriceString != null
+                                        ? 'Unlock Lifetime • $_livePriceString'
+                                        : 'Unlock Lifetime',
+                                    style: const TextStyle(
+                                      fontSize: 15.5,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: -0.2,
+                                    ),
+                                  ),
+                          ),
+                        ),
+
+                        const SizedBox(height: 18),
+
+                        // Quiet Minimal Footer Links
+                        Wrap(
+                          alignment: WrapAlignment.center,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 2,
+                          runSpacing: 4,
+                          children: [
+                            _buildPaywallFooterAction(
+                              label: _isRestoring
+                                  ? 'Restoring...'
+                                  : 'Restore Purchase',
+                              onTap: _isRestoring
+                                  ? () {}
+                                  : _handleRestorePurchases,
+                            ),
+                            _buildPaywallDot(),
+                            _buildPaywallFooterAction(
+                              label: 'Privacy Policy',
+                              onTap: () async {
+                                await widget.onPrivacyPolicyTap?.call();
+                              },
+                            ),
+                            _buildPaywallDot(),
+                            _buildPaywallFooterAction(
+                              label: 'Terms of Use',
+                              onTap: () async {
+                                await widget.onTermsOfUseTap?.call();
+                              },
+                            ),
+                            _buildPaywallDot(),
+                            _buildPaywallFooterAction(
+                              label: 'Contact Us',
+                              onTap: () async {
+                                await widget.onContactUsTap?.call();
+                              },
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildPaywallFeatureLine(String text) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Container(
+          width: 22,
+          height: 22,
+          decoration: BoxDecoration(
+            color: _AeroPalette.surfaceElevated,
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: _AeroPalette.borderBright,
+              width: 1,
+            ),
+          ),
+          child: const Icon(
+            Icons.check_rounded,
+            color: _AeroPalette.textPrimary,
+            size: 13,
+          ),
+        ),
+        const SizedBox(width: 13),
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: _AeroPalette.textPrimary,
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              height: 1.3,
+              letterSpacing: -0.1,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPaywallFooterAction({
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        child: Text(
+          label,
+          style: const TextStyle(
+            color: _AeroPalette.textSecondary,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPaywallDot() {
+    return const Padding(
+      padding: EdgeInsets.symmetric(horizontal: 2),
+      child: Text(
+        '•',
+        style: TextStyle(
+          color: _AeroPalette.borderBright,
+          fontSize: 13,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
+    );
   }
 }
 
@@ -375,20 +1316,26 @@ class _AeroLabSuiteWidgetState extends State<AeroLabSuiteWidget> {
 class _HomeDashboardPage extends StatelessWidget {
   const _HomeDashboardPage({
     super.key,
+    required this.isPro,
+    required this.isRestoring,
     required this.onOpenWebView,
     required this.onOpenDragLab,
     required this.onOpenIsaLab,
     required this.onOpenTurnLab,
     required this.onOpenLicenses,
+    required this.onRestorePurchasesTap,
     required this.onPrivacyPolicyTap,
     required this.onTermsOfUseTap,
   });
 
+  final bool isPro;
+  final bool isRestoring;
   final VoidCallback onOpenWebView;
   final VoidCallback onOpenDragLab;
   final VoidCallback onOpenIsaLab;
   final VoidCallback onOpenTurnLab;
   final VoidCallback onOpenLicenses;
+  final VoidCallback onRestorePurchasesTap;
   final Future Function()? onPrivacyPolicyTap;
   final Future Function()? onTermsOfUseTap;
 
@@ -416,7 +1363,7 @@ class _HomeDashboardPage extends StatelessWidget {
                   _buildHeader(isTablet: isTablet, compact: isCompactHeight),
                   SizedBox(height: gap),
 
-                  // Primary Hero Card: 3D Aerodynamics WebView
+                  // Primary Hero Card: 3D Aerodynamics WebView (PRO)
                   Expanded(
                     flex: isTablet ? 11 : 10,
                     child: _Hero3DCard(
@@ -478,7 +1425,7 @@ class _HomeDashboardPage extends StatelessWidget {
 
                   SizedBox(height: isCompactHeight ? 8 : 11),
 
-                  // The 3 Offline Labs (Row on Tablet, Stacked Expanded Cards on Mobile)
+                  // The 3 Offline Labs (Total Drag Curve = FREE, ISA & Turn = PRO)
                   Expanded(
                     flex: isTablet ? 10 : 15,
                     child: isTablet
@@ -577,7 +1524,7 @@ class _HomeDashboardPage extends StatelessWidget {
 
                   SizedBox(height: isCompactHeight ? 10 : 14),
 
-                  // Bottom Legal Footer (Licenses | Privacy Policy | Terms of Use)
+                  // Bottom Smart Footer (Restore Purchase if free / Licenses if Pro | Privacy | Terms)
                   _buildFooter(),
                 ],
               ),
@@ -685,11 +1632,17 @@ class _HomeDashboardPage extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.spaceEvenly,
         children: [
           Flexible(
-            child: _FooterLinkButton(
-              label: 'Licenses',
-              icon: Icons.verified_user_outlined,
-              onTap: onOpenLicenses,
-            ),
+            child: isPro
+                ? _FooterLinkButton(
+                    label: 'Licenses',
+                    icon: Icons.verified_user_outlined,
+                    onTap: onOpenLicenses,
+                  )
+                : _FooterLinkButton(
+                    label: isRestoring ? 'Restoring...' : 'Restore Purchase',
+                    icon: Icons.restore_rounded,
+                    onTap: isRestoring ? () {} : onRestorePurchasesTap,
+                  ),
           ),
           Container(
             width: 1,
@@ -1309,7 +2262,6 @@ class _AeroWebViewPageState extends State<_AeroWebViewPage> {
   }
 
   void _initProtectedWebView() {
-    // In FlutterFlow Test Mode (Web), avoid instantiating native WebViewController
     if (kIsWeb) {
       setState(() {
         _isLoading = false;
@@ -1362,7 +2314,6 @@ class _AeroWebViewPageState extends State<_AeroWebViewPage> {
           },
           onPageFinished: (String _) async {
             if (!mounted) return;
-            // Enforce zoom lock on both iOS WKWebView and Android WebView
             try {
               await controller.enableZoom(false);
               await controller.runJavaScript('''
@@ -1379,9 +2330,7 @@ class _AeroWebViewPageState extends State<_AeroWebViewPage> {
                   document.addEventListener('gestureend', function(e) { e.preventDefault(); }, { passive: false });
                 })();
               ''');
-            } catch (_) {
-              // Silent catch - never log URL or internal error strings
-            }
+            } catch (_) {}
             if (!mounted) return;
             if (!_hasConnectionError) {
               setState(() {
@@ -1390,7 +2339,6 @@ class _AeroWebViewPageState extends State<_AeroWebViewPage> {
             }
           },
           onNavigationRequest: (NavigationRequest request) {
-            // Keep main-frame navigation strictly inside the allowed host
             if (!request.isMainFrame) {
               return NavigationDecision.navigate;
             }
@@ -1403,7 +2351,6 @@ class _AeroWebViewPageState extends State<_AeroWebViewPage> {
             return NavigationDecision.prevent;
           },
           onWebResourceError: (WebResourceError error) {
-            // Never log error.description or error.url to prevent any URL leak
             final bool mainFrameFailure = error.isForMainFrame ?? true;
             if (mainFrameFailure && mounted) {
               setState(() {
@@ -1456,7 +2403,6 @@ class _AeroWebViewPageState extends State<_AeroWebViewPage> {
   Widget build(BuildContext context) {
     return Column(
       children: [
-        // Top banner with ONLY back arrow and title (strictly NO refresh button)
         _SubPageBanner(
           title: '3D Aerodynamics Lab',
           subtitle: 'Interactive C172S Wind Tunnel',
@@ -1546,7 +2492,6 @@ class _AeroWebViewPageState extends State<_AeroWebViewPage> {
       );
     }
 
-    // When offline or failed: completely unmount WebViewWidget so native error page/URL is NEVER shown
     if (_hasConnectionError || _controller == null) {
       return Center(
         child: ConstrainedBox(
@@ -1650,7 +2595,6 @@ class _AeroWebViewPageState extends State<_AeroWebViewPage> {
     return Stack(
       children: [
         WebViewWidget(controller: _controller!),
-        // Opaque branded cover while loading so native error frames can never flash
         if (_isLoading)
           Positioned.fill(
             child: Container(
@@ -1701,7 +2645,7 @@ class _AeroWebViewPageState extends State<_AeroWebViewPage> {
 }
 
 // =============================================================================
-// PAGE 3: TOTAL DRAG CURVE & POWER REQUIRED LAB (100% OFFLINE)
+// PAGE 3: TOTAL DRAG CURVE & POWER REQUIRED LAB (100% OFFLINE — FREE TOOL)
 // =============================================================================
 
 class _AircraftAeroPreset {
@@ -1801,8 +2745,8 @@ class _TotalDragLabPageState extends State<_TotalDragLabPage> {
 
   double get _cd0 {
     final double base = _preset.cd0Clean;
-    if (_configIndex == 1) return base + 0.018; // Approach flaps
-    if (_configIndex == 2) return base + 0.055; // Full flaps + gear
+    if (_configIndex == 1) return base + 0.018;
+    if (_configIndex == 2) return base + 0.055;
     return base;
   }
 
@@ -1846,7 +2790,6 @@ class _TotalDragLabPageState extends State<_TotalDragLabPage> {
     final double s = _preset.wingAreaM2;
     final double k = 1.0 / (math.pi * _effectiveOswald * _preset.aspectRatio);
 
-    // Exact characteristic speeds (m/s -> kt)
     final double vStallMs = math.sqrt((2.0 * weightN) / (rho * s * _clMax));
     final double vMdMs = math.sqrt((2.0 * weightN) / (rho * s)) *
         math.pow(k / _cd0, 0.25).toDouble();
@@ -1862,7 +2805,6 @@ class _TotalDragLabPageState extends State<_TotalDragLabPage> {
     final double activeTasKt = _selectedTasKt.clamp(minChartKt, maxChartKt);
     final double vMs = activeTasKt * _AeroPhysics.ktToMs;
 
-    // Exact drag & power at active TAS
     final double q = 0.5 * rho * vMs * vMs;
     final double cl = weightN / (q * s);
     final double cdP = _cd0;
@@ -1939,7 +2881,6 @@ class _TotalDragLabPageState extends State<_TotalDragLabPage> {
                       ],
                     ),
                     const SizedBox(height: 10),
-                    // Interactive Touch-Scrubbable Drag/Power Chart
                     SizedBox(
                       height: isWide ? 310 : 235,
                       width: double.infinity,
@@ -1984,7 +2925,6 @@ class _TotalDragLabPageState extends State<_TotalDragLabPage> {
                       ),
                     ),
                     const SizedBox(height: 10),
-                    // Chart Legend
                     Wrap(
                       spacing: 14,
                       runSpacing: 6,
@@ -2299,7 +3239,6 @@ class _DragCurvePainter extends CustomPainter {
   final bool showPower;
 
   double _metricAt(double kt, {required int type}) {
-    // type: 0 = total, 1 = parasite, 2 = induced
     final double v = kt * _AeroPhysics.ktToMs;
     final double q = 0.5 * rho * v * v;
     final double cl = weightN / (q * wingAreaM2);
@@ -2307,7 +3246,7 @@ class _DragCurvePainter extends CustomPainter {
     final double di = q * wingAreaM2 * kFactor * cl * cl;
     double val = type == 1 ? dp : (type == 2 ? di : dp + di);
     if (showPower) {
-      val = (val * v) / 1000.0; // kW
+      val = (val * v) / 1000.0;
     }
     return val;
   }
@@ -2328,7 +3267,6 @@ class _DragCurvePainter extends CustomPainter {
 
     if (plot.width <= 10 || plot.height <= 10) return;
 
-    // Determine Y scale gracefully (anchored around minimum drag/power)
     final double refSpeed = showPower ? vMpKt : vMdKt;
     final double refMinVal = _metricAt(refSpeed, type: 0);
     final double maxEndVal = _metricAt(maxKt, type: 0);
@@ -2344,31 +3282,26 @@ class _DragCurvePainter extends CustomPainter {
       return plot.bottom - t * plot.height;
     }
 
-    // Plot background
     canvas.drawRRect(
       RRect.fromRectAndRadius(plot, const Radius.circular(10)),
       Paint()..color = _AeroPalette.surfaceSubtle,
     );
 
-    // Clip curves to plot area
     canvas.save();
     canvas.clipRRect(RRect.fromRectAndRadius(plot, const Radius.circular(10)));
 
-    // Shaded stall region (< Vs)
     final double xStall = xOf(vStallKt);
     canvas.drawRect(
       Rect.fromLTRB(plot.left, plot.top, xStall, plot.bottom),
       Paint()..color = _AeroPalette.a(_AeroPalette.coral, 0.14),
     );
 
-    // Shaded Region of Reversed Command (Vs to Vmd)
     final double xMd = xOf(vMdKt);
     canvas.drawRect(
       Rect.fromLTRB(xStall, plot.top, xMd, plot.bottom),
       Paint()..color = _AeroPalette.a(_AeroPalette.amber, 0.07),
     );
 
-    // Horizontal grid lines
     final Paint gridPaint = Paint()
       ..color = _AeroPalette.a(_AeroPalette.border, 0.55)
       ..strokeWidth = 0.8;
@@ -2377,7 +3310,6 @@ class _DragCurvePainter extends CustomPainter {
       canvas.drawLine(Offset(plot.left, y), Offset(plot.right, y), gridPaint);
     }
 
-    // Vertical reference lines for Vs, Vmp, Vmd
     void drawRefLine(double kt, Color color) {
       final double x = xOf(kt);
       final Paint p = Paint()
@@ -2398,7 +3330,6 @@ class _DragCurvePainter extends CustomPainter {
     drawRefLine(vMpKt, _AeroPalette.violet);
     drawRefLine(vMdKt, _AeroPalette.emerald);
 
-    // Build curve paths
     const int steps = 90;
     final Path totalPath = Path();
     final Path parasitePath = Path();
@@ -2430,7 +3361,6 @@ class _DragCurvePainter extends CustomPainter {
       }
     }
 
-    // Subtle gradient under total curve
     canvas.drawPath(
       fillPath,
       Paint()
@@ -2444,7 +3374,6 @@ class _DragCurvePainter extends CustomPainter {
         ).createShader(plot),
     );
 
-    // Draw parasite & induced curves
     canvas.drawPath(
       parasitePath,
       Paint()
@@ -2460,7 +3389,6 @@ class _DragCurvePainter extends CustomPainter {
         ..strokeWidth = 1.6,
     );
 
-    // Draw main total curve
     canvas.drawPath(
       totalPath,
       Paint()
@@ -2470,7 +3398,6 @@ class _DragCurvePainter extends CustomPainter {
         ..strokeCap = StrokeCap.round,
     );
 
-    // Mark Vmd / L/D max dot
     final double yMd = yOf(_metricAt(vMdKt, type: 0));
     canvas.drawCircle(
       Offset(xMd, yMd),
@@ -2478,7 +3405,6 @@ class _DragCurvePainter extends CustomPainter {
       Paint()..color = _AeroPalette.emerald,
     );
 
-    // Active touch cursor line & glowing marker
     final double xAct = xOf(activeKt);
     final double yAct = yOf(_metricAt(activeKt, type: 0));
     canvas.drawLine(
@@ -2506,7 +3432,6 @@ class _DragCurvePainter extends CustomPainter {
 
     canvas.restore();
 
-    // Plot border
     canvas.drawRRect(
       RRect.fromRectAndRadius(plot, const Radius.circular(10)),
       Paint()
@@ -2515,7 +3440,6 @@ class _DragCurvePainter extends CustomPainter {
         ..strokeWidth = 1.0,
     );
 
-    // Y-axis labels
     for (int i = 0; i <= 4; i++) {
       final double val = yMax * i / 4.0;
       final double y = plot.bottom - (plot.height * i / 4.0);
@@ -2536,7 +3460,6 @@ class _DragCurvePainter extends CustomPainter {
       );
     }
 
-    // X-axis speed ticks
     for (int i = 0; i <= 4; i++) {
       final double kt = minKt + (maxKt - minKt) * i / 4.0;
       final double x = plot.left + (plot.width * i / 4.0);
@@ -2550,7 +3473,6 @@ class _DragCurvePainter extends CustomPainter {
       );
     }
 
-    // Top marker tags for Vs and Vmd
     _paintText(
       canvas,
       'Vs',
@@ -2686,7 +3608,6 @@ class _IsaTasLabPageState extends State<_IsaTasLabPage> {
                       ],
                     ),
                     const SizedBox(height: 12),
-                    // CAS -> EAS -> TAS / MACH pipeline
                     Row(
                       children: [
                         Expanded(
@@ -2741,7 +3662,6 @@ class _IsaTasLabPageState extends State<_IsaTasLabPage> {
                       ],
                     ),
                     const SizedBox(height: 14),
-                    // Live ICAO Atmospheric Profile Plot
                     const Text(
                       'ICAO Standard Atmosphere Profile (Tropopause at 36,089 ft)',
                       style: TextStyle(
@@ -3110,7 +4030,6 @@ class _IsaProfilePainter extends CustomPainter {
       return plot.bottom - t * plot.height;
     }
 
-    // Background
     canvas.drawRRect(
       RRect.fromRectAndRadius(plot, const Radius.circular(10)),
       Paint()..color = _AeroPalette.surfaceSubtle,
@@ -3119,14 +4038,12 @@ class _IsaProfilePainter extends CustomPainter {
     canvas.save();
     canvas.clipRRect(RRect.fromRectAndRadius(plot, const Radius.circular(10)));
 
-    // Stratosphere tint above 36,089 ft
     final double yTrop = yOf(_AeroPhysics.tropFt);
     canvas.drawRect(
       Rect.fromLTRB(plot.left, plot.top, plot.right, yTrop),
       Paint()..color = _AeroPalette.a(_AeroPalette.violet, 0.11),
     );
 
-    // Grid lines
     final Paint grid = Paint()
       ..color = _AeroPalette.a(_AeroPalette.border, 0.5)
       ..strokeWidth = 0.8;
@@ -3135,7 +4052,6 @@ class _IsaProfilePainter extends CustomPainter {
       canvas.drawLine(Offset(plot.left, y), Offset(plot.right, y), grid);
     }
 
-    // 0 C freezing vertical reference
     final double xZero = xOf(0.0);
     canvas.drawLine(
       Offset(xZero, plot.top),
@@ -3145,7 +4061,6 @@ class _IsaProfilePainter extends CustomPainter {
         ..strokeWidth = 1.0,
     );
 
-    // Tropopause horizontal dashed line
     final Paint tropPaint = Paint()
       ..color = _AeroPalette.a(_AeroPalette.violet, 0.7)
       ..strokeWidth = 1.1;
@@ -3159,7 +4074,6 @@ class _IsaProfilePainter extends CustomPainter {
       dx += 9;
     }
 
-    // Standard ISA Temperature Profile Line
     final Path isaPath = Path()
       ..moveTo(xOf(15.0), yOf(0.0))
       ..lineTo(xOf(-56.5), yTrop)
@@ -3173,7 +4087,6 @@ class _IsaProfilePainter extends CustomPainter {
         ..strokeWidth = 2.4,
     );
 
-    // ISA Deviation horizontal connector at current Pressure Altitude
     final double yPa = yOf(pressureAltFt);
     final double xIsa = xOf(isaTempC);
     final double xOat = xOf(oatC);
@@ -3188,14 +4101,12 @@ class _IsaProfilePainter extends CustomPainter {
         ..strokeWidth = 2.6,
     );
 
-    // ISA dot
     canvas.drawCircle(
       Offset(xIsa, yPa),
       4,
       Paint()..color = _AeroPalette.cyan,
     );
 
-    // Current OAT operating dot
     canvas.drawCircle(
       Offset(xOat, yPa),
       8,
@@ -3212,7 +4123,6 @@ class _IsaProfilePainter extends CustomPainter {
       Paint()..color = devColor,
     );
 
-    // Tropopause label
     _paintText(
       canvas,
       'TROPOPAUSE FL360 (-56.5°C)',
@@ -3225,7 +4135,6 @@ class _IsaProfilePainter extends CustomPainter {
 
     canvas.restore();
 
-    // Border
     canvas.drawRRect(
       RRect.fromRectAndRadius(plot, const Radius.circular(10)),
       Paint()
@@ -3234,7 +4143,6 @@ class _IsaProfilePainter extends CustomPainter {
         ..strokeWidth = 1.0,
     );
 
-    // Y axis (Altitude in FL)
     for (int a = 0; a <= 40000; a += 10000) {
       final double y = yOf(a.toDouble());
       _paintText(
@@ -3247,7 +4155,6 @@ class _IsaProfilePainter extends CustomPainter {
       );
     }
 
-    // X axis (Temperature C)
     for (final int t in [-60, -30, 0, 30]) {
       _paintText(
         canvas,
@@ -3318,7 +4225,6 @@ class _TurnVisualizerLabPageState extends State<_TurnVisualizerLabPage>
     final double vMs = _tasKt * _AeroPhysics.ktToMs;
     final double vFps = _tasKt * _AeroPhysics.ktToFps;
 
-    // Exact coordinated level turn equations
     final double loadFactor = 1.0 / math.cos(bankRad);
     final double radiusFt =
         (vFps * vFps) / (_AeroPhysics.gFt * math.tan(bankRad));
@@ -3720,7 +4626,6 @@ class _TurnRadarPainter extends CustomPainter {
     final double minDim = math.min(size.width, size.height);
     final double basePixelRadius = minDim * 0.30;
 
-    // Compass range rings
     final Paint ringPaint = Paint()
       ..color = _AeroPalette.a(_AeroPalette.border, 0.55)
       ..style = PaintingStyle.stroke
@@ -3729,7 +4634,6 @@ class _TurnRadarPainter extends CustomPainter {
     canvas.drawCircle(center, basePixelRadius, ringPaint);
     canvas.drawCircle(center, basePixelRadius * 1.45, ringPaint);
 
-    // Crosshairs
     canvas.drawLine(
       Offset(center.dx - basePixelRadius * 1.5, center.dy),
       Offset(center.dx + basePixelRadius * 1.5, center.dy),
@@ -3741,7 +4645,6 @@ class _TurnRadarPainter extends CustomPainter {
       ringPaint,
     );
 
-    // Compass labels
     _paintText(canvas, 'N', Offset(center.dx, 8),
         centerX: true, color: _AeroPalette.textMuted, fontSize: 10, bold: true);
     _paintText(canvas, 'S', Offset(center.dx, size.height - 18),
@@ -3754,7 +4657,6 @@ class _TurnRadarPainter extends CustomPainter {
         fontSize: 10,
         bold: true);
 
-    // Zero-wind Air Circle
     canvas.drawCircle(
       center,
       basePixelRadius,
@@ -3764,14 +4666,12 @@ class _TurnRadarPainter extends CustomPainter {
         ..strokeWidth = 2.4,
     );
 
-    // Wind-Drifted Ground Track (if wind > 0)
     if (windKt > 0.5) {
       final double windRatio = (windKt / tasKt).clamp(0.0, 0.75);
       final double windToRad = (windFromDeg + 180.0) * math.pi / 180.0;
       final double wxDir = math.sin(windToRad);
       final double wyDir = -math.cos(windToRad);
 
-      // Compute full 360-deg trochoid centered gently inside radar
       const int segs = 72;
       final Path groundPath = Path();
       final double driftPerRad = basePixelRadius * windRatio;
@@ -3801,7 +4701,6 @@ class _TurnRadarPainter extends CustomPainter {
           ..strokeWidth = 2.0,
       );
 
-      // Wind direction badge top-left
       _paintText(
         canvas,
         'WIND ${windFromDeg.toInt().toString().padLeft(3, '0')}° / ${windKt.toInt()}kt',
@@ -3812,14 +4711,12 @@ class _TurnRadarPainter extends CustomPainter {
       );
     }
 
-    // Current animated aircraft position along clockwise air circle
     final double theta = phase * 2.0 * math.pi;
     final Offset acPos = Offset(
       center.dx - basePixelRadius * math.cos(theta),
       center.dy - basePixelRadius * math.sin(theta),
     );
 
-    // Radius Vector Line
     canvas.drawLine(
       center,
       acPos,
@@ -3829,7 +4726,6 @@ class _TurnRadarPainter extends CustomPainter {
     );
     canvas.drawCircle(center, 3.5, Paint()..color = _AeroPalette.emerald);
 
-    // Label radius vector at midpoint
     final Offset mid = Offset(
       (center.dx + acPos.dx) * 0.5,
       (center.dy + acPos.dy) * 0.5 - 8,
@@ -3844,10 +4740,9 @@ class _TurnRadarPainter extends CustomPainter {
       bold: true,
     );
 
-    // Draw rotated aircraft glyph tangent to circle
     canvas.save();
     canvas.translate(acPos.dx, acPos.dy);
-    canvas.rotate(theta); // At theta=0, nose points up (-Y)
+    canvas.rotate(theta);
     final Paint acGlow = Paint()
       ..color = _AeroPalette.a(_AeroPalette.cyan, 0.25);
     canvas.drawCircle(Offset.zero, 12, acGlow);
@@ -3873,7 +4768,6 @@ class _TurnRadarPainter extends CustomPainter {
     canvas.drawPath(plane, Paint()..color = Colors.white);
     canvas.restore();
 
-    // Mini Bank Angle Attitude Indicator (top-right corner)
     final Offset attCenter = Offset(size.width - 38, 36);
     const double attR = 22.0;
     canvas.drawCircle(
@@ -3892,7 +4786,6 @@ class _TurnRadarPainter extends CustomPainter {
     canvas.save();
     canvas.translate(attCenter.dx, attCenter.dy);
     canvas.rotate(bankDeg * math.pi / 180.0);
-    // Wing bars
     canvas.drawLine(
       const Offset(-14, 0),
       const Offset(14, 0),
@@ -3921,7 +4814,6 @@ class _TurnRadarPainter extends CustomPainter {
 
     canvas.restore();
 
-    // Outer border
     canvas.drawRRect(
       RRect.fromRectAndRadius(bounds, const Radius.circular(12)),
       Paint()

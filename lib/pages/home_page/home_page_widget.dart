@@ -67,6 +67,9 @@ class _HomePageWidgetState extends State<HomePageWidget> {
                     await launchURL(
                         'https://doc-hosting.flycricket.io/aerofoil-3d-terms-of-use/ceb0927c-6f6b-4ab3-b7df-bac4b766f797/terms');
                   },
+                  onContactUsTap: () async {
+                    await launchURL('https://discord.com/invite/3jJkuQeKaz ');
+                  },
                 ),
               ),
             ),
