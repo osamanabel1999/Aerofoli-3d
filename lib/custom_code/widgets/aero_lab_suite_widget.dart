@@ -283,6 +283,8 @@ class _AeroLabSuiteWidgetState extends State<AeroLabSuiteWidget> {
 
   // RevenueCat State
   bool _isPro = false;
+  bool _sessionPurchaseConfirmed = false;
+  bool _listenerAttached = false;
   bool _isLoadingOfferings = false;
   bool _isPurchasing = false;
   bool _isRestoring = false;
@@ -306,12 +308,84 @@ class _AeroLabSuiteWidgetState extends State<AeroLabSuiteWidget> {
   @override
   void dispose() {
     _toastTimer?.cancel();
+    if (_listenerAttached && !kIsWeb) {
+      try {
+        Purchases.removeCustomerInfoUpdateListener(_onCustomerInfoUpdated);
+      } catch (_) {}
+      _listenerAttached = false;
+    }
     super.dispose();
   }
 
   // ===========================================================================
   // REVENUECAT BACKGROUND SYNC & ACTIONS
   // ===========================================================================
+  bool _hasProAccess(CustomerInfo info) {
+    // 1) Exact RevenueCat Entitlement ID match
+    if (info.entitlements.active.containsKey(_kProEntitlementId)) {
+      return true;
+    }
+    // 2) Any active entitlement in this single-tier Lifetime Pro app
+    if (info.entitlements.active.isNotEmpty) {
+      return true;
+    }
+    // 3) Direct App Store Non-Consumable receipt check
+    final String? loadedProductId =
+        _lifetimePackage?.storeProduct.identifier ?? _directProduct?.identifier;
+    if (info.allPurchasedProductIdentifiers.contains(_kDirectProductId) ||
+        (loadedProductId != null &&
+            info.allPurchasedProductIdentifiers.contains(loadedProductId))) {
+      return true;
+    }
+    // 4) Non-subscription transaction log check
+    for (final StoreTransaction tx in info.nonSubscriptionTransactions) {
+      if (tx.productIdentifier == _kDirectProductId ||
+          (loadedProductId != null &&
+              tx.productIdentifier == loadedProductId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  CustomerInfo? _extractCustomerInfo(dynamic result) {
+    if (result is CustomerInfo) {
+      return result;
+    }
+    try {
+      final dynamic info = result.customerInfo;
+      if (info is CustomerInfo) {
+        return info;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  void _onCustomerInfoUpdated(CustomerInfo info) {
+    final bool hasPro = _hasProAccess(info);
+    if (!mounted) return;
+    if (hasPro || !_sessionPurchaseConfirmed) {
+      if (_isPro != hasPro) {
+        setState(() => _isPro = hasPro);
+      }
+    }
+  }
+
+  void _unlockProAccess({required String message}) {
+    _sessionPurchaseConfirmed = true;
+    if (!mounted) return;
+    HapticFeedback.heavyImpact();
+    final _AeroPage destination = _currentPage == _AeroPage.paywall
+        ? (_pendingTargetPage ?? _AeroPage.home)
+        : _currentPage;
+    setState(() {
+      _isPro = true;
+      _pendingTargetPage = null;
+      _currentPage = destination;
+    });
+    _showToast(message, isSuccess: true);
+  }
+
   Future<bool> _ensureConfigured() async {
     if (kIsWeb) return false;
     try {
@@ -320,6 +394,10 @@ class _AeroLabSuiteWidgetState extends State<AeroLabSuiteWidget> {
         await Purchases.configure(
           PurchasesConfiguration(_kAppleApiKey),
         );
+      }
+      if (!_listenerAttached) {
+        Purchases.addCustomerInfoUpdateListener(_onCustomerInfoUpdated);
+        _listenerAttached = true;
       }
       return true;
     } catch (e) {
@@ -332,21 +410,25 @@ class _AeroLabSuiteWidgetState extends State<AeroLabSuiteWidget> {
     if (kIsWeb) return;
     if (!await _ensureConfigured()) return;
     await Future.wait([
-      _refreshEntitlementStatus(),
+      _refreshEntitlementStatus(forceFresh: true),
       _loadLifetimeOffering(),
     ]);
   }
 
-  Future<bool> _refreshEntitlementStatus() async {
+  Future<bool> _refreshEntitlementStatus({bool forceFresh = false}) async {
     if (!await _ensureConfigured()) return _isPro;
     try {
+      if (forceFresh) {
+        try {
+          await Purchases.invalidateCustomerInfoCache();
+        } catch (_) {}
+      }
       final CustomerInfo info = await Purchases.getCustomerInfo();
-      final bool hasPro =
-          info.entitlements.active.containsKey(_kProEntitlementId);
-      if (mounted) {
+      final bool hasPro = _hasProAccess(info);
+      if (mounted && (hasPro || !_sessionPurchaseConfirmed)) {
         setState(() => _isPro = hasPro);
       }
-      return hasPro;
+      return hasPro || _sessionPurchaseConfirmed;
     } catch (_) {
       return _isPro;
     }
@@ -441,31 +523,40 @@ class _AeroLabSuiteWidgetState extends State<AeroLabSuiteWidget> {
         return;
       }
 
-      if (pkg != null) {
-        await Purchases.purchasePackage(pkg);
-      } else {
-        await Purchases.purchaseStoreProduct(direct!);
+      final dynamic purchaseResult = (pkg != null)
+          ? await Purchases.purchasePackage(pkg)
+          : await Purchases.purchaseStoreProduct(direct!);
+
+      // Inspect CustomerInfo returned directly from StoreKit/RevenueCat
+      final CustomerInfo? directInfo = _extractCustomerInfo(purchaseResult);
+      bool hasPro = directInfo != null && _hasProAccess(directInfo);
+
+      // Force-refresh cache if entitlement is still propagating
+      if (!hasPro) {
+        hasPro = await _refreshEntitlementStatus(forceFresh: true);
       }
 
-      final bool hasPro = await _refreshEntitlementStatus();
-
-      if (!mounted) return;
-
-      if (hasPro) {
-        HapticFeedback.heavyImpact();
-        final _AeroPage destination = _pendingTargetPage ?? _AeroPage.home;
-        setState(() {
-          _isPro = true;
-          _pendingTargetPage = null;
-          _currentPage = destination;
-        });
-        _showToast(
-          'Lifetime Pro unlocked. Welcome aboard.',
-          isSuccess: true,
-        );
-      }
+      // Note: purchasePackage / purchaseStoreProduct only returns without
+      // throwing when Apple StoreKit confirms the purchase succeeded.
+      _unlockProAccess(
+        message: 'Lifetime Pro unlocked. Welcome aboard.',
+      );
     } on PlatformException catch (e) {
       final PurchasesErrorCode code = PurchasesErrorHelper.getErrorCode(e);
+      if (code == PurchasesErrorCode.productAlreadyPurchasedError) {
+        try {
+          await Purchases.invalidateCustomerInfoCache();
+        } catch (_) {}
+        try {
+          final CustomerInfo restoredInfo = await Purchases.restorePurchases();
+          if (_hasProAccess(restoredInfo)) {
+            _unlockProAccess(
+              message: 'Purchase restored. Full access unlocked.',
+            );
+            return;
+          }
+        } catch (_) {}
+      }
       if (code != PurchasesErrorCode.purchaseCancelledError && mounted) {
         _showToast(
           'Purchase error [${e.code}]: ${e.message ?? 'Please try again.'}',
@@ -499,25 +590,18 @@ class _AeroLabSuiteWidgetState extends State<AeroLabSuiteWidget> {
 
     try {
       if (!await _ensureConfigured()) return;
+      try {
+        await Purchases.invalidateCustomerInfoCache();
+      } catch (_) {}
+
       final CustomerInfo info = await Purchases.restorePurchases();
-      final bool hasPro =
-          info.entitlements.active.containsKey(_kProEntitlementId);
+      final bool hasPro = _hasProAccess(info);
 
       if (!mounted) return;
 
       if (hasPro) {
-        HapticFeedback.heavyImpact();
-        final _AeroPage destination = _currentPage == _AeroPage.paywall
-            ? (_pendingTargetPage ?? _AeroPage.home)
-            : _currentPage;
-        setState(() {
-          _isPro = true;
-          _pendingTargetPage = null;
-          _currentPage = destination;
-        });
-        _showToast(
-          'Purchase restored. Full access unlocked.',
-          isSuccess: true,
+        _unlockProAccess(
+          message: 'Purchase restored. Full access unlocked.',
         );
       } else {
         _showToast('No previous purchase found for this account.');
@@ -1761,7 +1845,6 @@ class _Hero3DCard extends StatelessWidget {
             borderRadius: BorderRadius.circular(21),
             child: Stack(
               children: [
-                // Background wireframe airflow graphic
                 Positioned.fill(
                   child: CustomPaint(
                     painter: _HeroAirflowBgPainter(),
@@ -1942,7 +2025,6 @@ class _HeroAirflowBgPainter extends CustomPainter {
       canvas.drawPath(path, linePaint);
     }
 
-    // Subtle wing airfoil silhouette on right
     final Paint wingPaint = Paint()
       ..color = _AeroPalette.a(_AeroPalette.cyan, 0.08)
       ..style = PaintingStyle.fill;
@@ -2735,10 +2817,10 @@ class _TotalDragLabPageState extends State<_TotalDragLabPage> {
   ];
 
   int _presetIndex = 0;
-  int _configIndex = 0; // 0: Clean, 1: Approach, 2: Landing
-  bool _showPowerMode = false; // false = Drag (N/lbf), true = Power (kW/HP)
+  int _configIndex = 0;
+  bool _showPowerMode = false;
   double _altitudeFt = 4000;
-  double _weightPercent = 100.0; // 70% to 115%
+  double _weightPercent = 100.0;
   double _selectedTasKt = 75.0;
 
   _AircraftAeroPreset get _preset => _presets[_presetIndex];
